@@ -80,7 +80,25 @@ def generate_ai_explanation(alert):
             },
         )
 
-        return json.loads(response.text)
+        result = json.loads(response.text)
+        if not isinstance(result, dict):
+            raise ValueError("AI response must be a JSON object")
+
+        explanation = result.get("explanation")
+        actions = result.get("recommended_actions")
+        if (
+            not isinstance(explanation, str)
+            or not explanation.strip()
+            or not isinstance(actions, list)
+            or not actions
+            or not all(isinstance(action, str) and action.strip() for action in actions)
+        ):
+            raise ValueError("AI response has invalid explanation or actions")
+
+        return {
+            "explanation": explanation,
+            "recommended_actions": actions,
+        }
 
     except Exception as e:
         logger.error("Gemini explanation failed: %s", str(e))
@@ -199,23 +217,30 @@ def detect_anomalies(events):
     return alerts
 
 
+def iter_dynamodb_items(operation, **kwargs):
+    """Yield items across DynamoDB pages, including empty intermediate pages."""
+    while True:
+        response = operation(**kwargs)
+        yield from response.get("Items", [])
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            return
+        kwargs["ExclusiveStartKey"] = last_key
+
+
 def query_recent_events(service, lookback_minutes):
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=lookback_minutes)).isoformat().replace("+00:00", "Z")
-    response = events_table.query(
-        KeyConditionExpression=Key("service").eq(service) & Key("timestamp").gte(cutoff)
-    )
-    return response.get("Items", [])
+    return list(iter_dynamodb_items(
+        events_table.query,
+        KeyConditionExpression=Key("service").eq(service) & Key("timestamp").gte(cutoff),
+    ))
 
 def recent_duplicate_exists(service, anomaly_type, cooldown_minutes=10):
     cutoff = (
         datetime.now(timezone.utc) - timedelta(minutes=cooldown_minutes)
     ).isoformat().replace("+00:00", "Z")
 
-    response = alerts_table.scan()
-
-    alerts = response.get("Items", [])
-
-    for alert in alerts:
+    for alert in iter_dynamodb_items(alerts_table.scan):
         if (
             alert.get("service") == service
             and alert.get("anomaly_type") == anomaly_type
